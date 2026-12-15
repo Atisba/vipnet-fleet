@@ -1,0 +1,34 @@
+# Local configuration, credentials, actual key distributions and installer packages
+config.local.json
+*.local.json
+.env
+.env.*
+local/
+[Dd][Ss][Tt]/
+[Rr][Ee][Pp][Oo][Rr][Tt][Ss]/
+*.dst
+*.DST
+*.rpm
+*.RPM
+*.csv
+*.CSV
+*.pdf
+*.PDF
+*.zip
+*.7z
+*.tar*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+known_hosts*
+vipnet_fleet_*.txt
+vipnet_fleet_*.tmp
+vipnet_2026_*.txt
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
