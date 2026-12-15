@@ -91,11 +91,12 @@ def find_files(require_rpm=True):
         if no in mapping:
             sys.exit(f"Повторный DST для клиента {no}: {mapping[no]} и {f}")
         mapping[no] = f
-    # Сначала ищем RPM рядом с самим скриптом (папка deploy),
+    # Рядом со скриптом, в стандартной local/ (даже при внешнем DST_DIR),
     # затем в текущем каталоге запуска и у файлов DST.
     script_dir = Path(__file__).resolve().parent
     rpm_candidates = list(dict.fromkeys([
         script_dir / RPM_NAME,
+        script_dir / "local" / RPM_NAME,
         Path.cwd() / RPM_NAME,
         DST_DIR / RPM_NAME,
         DST_DIR.parent / RPM_NAME,

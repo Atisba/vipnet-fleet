@@ -34,6 +34,19 @@ else
         echo 'conf/dst-passwords.csv уже существует; не изменён.'
     fi
 fi
+project_dir=$(pwd -P)
+printf '\nКуда положить файлы (стандартные пути):\n'
+printf '  DST-файлы: %s/local/dst/\n' "$project_dir"
+printf '  RPM ViPNet: %s/local/\n' "$project_dir"
+if [ -e config.local.json ] || [ -L config.local.json ]; then
+    printf '  Прежние настройки: %s/config.local.json\n' "$project_dir"
+    echo '  Для старых настроек оставьте действующие пути DST и CSV; они не изменены.'
+else
+    printf '  Настройки: %s/conf/settings.ini\n' "$project_dir"
+    printf '  Пароли DST: %s/conf/dst-passwords.csv\n' "$project_dir"
+    echo '  Если изменили путь dst_dir или имя CSV, ориентируйтесь на свои настройки.'
+fi
+echo '  PDF с паролями оставьте отдельно в защищённом каталоге.'
 if [ "${1:-}" = '--init-only' ]; then
     echo 'Создание локальных файлов завершено. Для установки зависимостей: ./setup.sh'
     exit 0

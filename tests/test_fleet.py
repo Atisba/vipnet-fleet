@@ -100,6 +100,17 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(mapping, self.mapping)
         self.assertIsNone(rpm)
 
+    def test_rpm_discovery_in_local_with_external_dst(self):
+        repo = self.base / "program"
+        local = repo / "local"
+        local.mkdir(parents=True)
+        rpm = local / fleet.RPM_NAME
+        rpm.write_text("synthetic RPM filename only")
+        with patch.object(fleet, "__file__", str(repo / "vipnet_fleet.py")):
+            mapping, found = fleet.find_files(require_rpm=True)
+        self.assertEqual(mapping, self.mapping)
+        self.assertEqual(found, rpm)
+
     def test_duplicate_host_id_conflict_includes_current_keys(self):
         rows = [dict(self.item), dict(self.item, ip="192.168.56.3", client_id="124", keys_issued_on="2025-01-01")]
         hosts, clients = fleet.detect_vipnet_duplicates(rows)
@@ -221,7 +232,10 @@ class EasySetupTests(unittest.TestCase):
                               check=True, capture_output=True, text=True)
 
     def test_setup_creates_private_files_and_is_idempotent(self):
-        self.run_setup()
+        setup_result = self.run_setup()
+        self.assertIn(str(self.root / "local/dst") + "/", setup_result.stdout)
+        self.assertIn(str(self.ini), setup_result.stdout)
+        self.assertIn(str(self.conf / "dst-passwords.csv"), setup_result.stdout)
         passwords = self.conf / "dst-passwords.csv"
         self.assertEqual(self.ini.read_bytes(), (self.conf / "settings.example.ini").read_bytes())
         self.assertEqual(passwords.read_bytes(), (self.conf / "dst-passwords.example.csv").read_bytes())
