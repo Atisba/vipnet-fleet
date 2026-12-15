@@ -226,13 +226,26 @@ def load_config(path):
         data = read_config_data(path)
         if not isinstance(data, dict):
             raise ValueError("ожидается JSON-объект")
-        required = {"dst_dir", "dst_prefix", "networks", "key_issued_cutoff", "control_node_id",
-                    "control_node_name", "control_node_ip", "service_host"}
+        required_hints = {
+            "dst_dir": "каталог с полученными DST-файлами (обычно local/dst/)",
+            "dst_prefix": "общая часть имени DST до номера; TEST_Client_123.dst → TEST_Client_",
+            "networks": "утверждённые частные подсети от сетевого администратора (CIDR)",
+            "key_issued_cutoff": "согласованный порог даты выпуска ключей, поле Keys issued on в vipnetclient info (ГГГГ-ММ-ДД)",
+            "control_node_id": "столбец ID нужного узла из vipnetclient list --nodes",
+            "control_node_name": "столбец Name той же строки из vipnetclient list --nodes",
+            "control_node_ip": "столбец Access IP той же строки из vipnetclient list --nodes",
+            "service_host": "доменное имя реально используемого внутреннего сервиса, без https:// и пути",
+        }
+        required = set(required_hints)
         allowed = required | {"rpm_name", "password_csv_name", "ssh_user", "ssh_port",
                               "allow_new_host_keys", "allow_unverified_passwords", "allow_changed_prefix"}
-        missing = required - data.keys()
+        missing = [key for key in required_hints if key not in data or data[key] is None
+                   or (isinstance(data[key], str) and not data[key].strip())
+                   or (key == "networks" and data[key] == [])]
         if missing:
-            raise ValueError("не заполнены поля: " + ", ".join(sorted(missing)))
+            details = "\n".join(f"  {key}: {required_hints[key]}" for key in missing)
+            raise ValueError("Заполните обязательные поля:\n" + details
+                             + "\nПодробные примеры: conf/settings.example.ini и conf/README.md")
         unknown = data.keys() - allowed
         if unknown:
             raise ValueError("неизвестные поля: " + ", ".join(sorted(unknown)))

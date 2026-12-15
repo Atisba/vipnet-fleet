@@ -266,8 +266,14 @@ class EasySetupTests(unittest.TestCase):
 
     def test_unfilled_template_cannot_start(self):
         self.run_setup()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as error:
             fleet.load_config(self.ini)
+        message = str(error.exception)
+        for field in ("dst_prefix", "networks", "key_issued_cutoff", "control_node_id",
+                      "control_node_name", "control_node_ip", "service_host"):
+            self.assertIn(field, message)
+        self.assertIn("vipnetclient list --nodes", message)
+        self.assertIn("conf/settings.example.ini", message)
 
     def test_commented_ini_loads_scope_and_safe_defaults(self):
         self.fill_ini()
