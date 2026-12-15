@@ -190,17 +190,116 @@ class FleetTests(unittest.TestCase):
             handle.write("synthetic")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_default_audit_never_calls_update_or_password_loader(self):
+    def test_default_menu_exit_never_reads_files_or_scans(self):
+        for args in ([], ["--apply"]):
+            with self.subTest(args=args), \
+                 patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)] + args), \
+                 patch.object(fleet.os, "geteuid", return_value=1000), \
+                 patch("builtins.input", side_effect=["invalid", "0"]), \
+                 patch.object(fleet, "find_files") as files, \
+                 patch.object(fleet, "scan_networks") as scan, \
+                 patch.object(fleet, "load_passwords") as passwords, \
+                 redirect_stdout(StringIO()) as output:
+                fleet.main()
+                self.assertIn("Выберите действие", output.getvalue())
+                self.assertIn("Неверный выбор", output.getvalue())
+                for number in range(8):
+                    self.assertIn(f"{number} —", output.getvalue())
+                files.assert_not_called()
+                scan.assert_not_called()
+                passwords.assert_not_called()
+
+    def test_menu_eof_never_scans(self):
         with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)]), \
              patch.object(fleet.os, "geteuid", return_value=1000), \
-             patch.object(fleet, "scan_networks", return_value=[]), \
-             patch.object(fleet, "load_passwords") as passwords, \
-             patch.object(fleet, "update_one") as update, \
+             patch("builtins.input", side_effect=EOFError), \
+             patch.object(fleet, "find_files") as files, \
+             patch.object(fleet, "scan_networks") as scan, \
              redirect_stdout(StringIO()):
             with self.assertRaises(SystemExit):
                 fleet.main()
-            passwords.assert_not_called()
+            files.assert_not_called()
+            scan.assert_not_called()
+
+    def test_audit_never_calls_update_or_password_loader(self):
+        for args in ([], ["--audit"]):
+            with self.subTest(args=args), \
+                 patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)] + args), \
+                 patch.object(fleet.os, "geteuid", return_value=1000), \
+                 patch("builtins.input", return_value="7") as menu_input, \
+                 patch.object(fleet, "scan_networks", return_value=[]) as scan, \
+                 patch.object(fleet, "find_files", wraps=fleet.find_files) as files, \
+                 patch.object(fleet, "load_passwords") as passwords, \
+                 patch.object(fleet, "update_one") as update, \
+                 redirect_stdout(StringIO()):
+                with self.assertRaisesRegex(SystemExit, "SSH-порт не найден"):
+                    fleet.main()
+                files.assert_called_once_with(require_rpm=False)
+                scan.assert_called_once_with(fleet.DEFAULT_NETWORKS)
+                passwords.assert_not_called()
+                update.assert_not_called()
+                if args:
+                    menu_input.assert_not_called()
+                else:
+                    menu_input.assert_called_once_with("Выбор: ")
+
+    def test_audit_with_host_returns_report_without_update(self):
+        item = dict(self.item, service_before_status="", status="OK",
+                    dst=self.mapping["123"].name, name_changed=False, outcome="")
+        with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path), "--audit"]), \
+             patch.object(fleet.os, "geteuid", return_value=1000), \
+             patch.object(fleet, "scan_networks", return_value=[item["ip"]]), \
+             patch.object(fleet, "inspect", return_value=item) as inspect, \
+             patch.object(fleet.getpass, "getpass", return_value="") as passwords, \
+             patch.object(fleet, "load_passwords") as dst_passwords, \
+             patch.object(fleet, "detect_vipnet_duplicates", return_value=({}, {})), \
+             patch.object(fleet, "export_report") as report, \
+             patch.object(fleet, "final_report") as final_report, \
+             patch.object(fleet, "update_one") as update, \
+             patch("builtins.input") as menu_input, \
+             redirect_stdout(StringIO()):
+            fleet.main()
+            inspect.assert_called_once_with(item["ip"], "", self.mapping)
+            report.assert_called_once_with([item], "inventory")
+            final_report.assert_called_once_with([item])
+            passwords.assert_called_once()
+            dst_passwords.assert_not_called()
             update.assert_not_called()
+            menu_input.assert_not_called()
+
+    def test_dst_only_modes_without_rpm(self):
+        for choice, handler_name in (("3", "repair_dst_mode"), ("6", "manual_assign_dst_mode")):
+            with self.subTest(choice=choice), \
+                 patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)]), \
+                 patch.object(fleet.os, "geteuid", return_value=1000), \
+                 patch("builtins.input", return_value=choice), \
+                 patch.object(fleet, "find_files", wraps=fleet.find_files) as files, \
+                 patch.object(fleet, "load_passwords", return_value=({}, None)) as passwords, \
+                 patch.object(fleet, handler_name) as handler, \
+                 patch.object(fleet, "scan_networks") as scan, \
+                 redirect_stdout(StringIO()):
+                fleet.main()
+                files.assert_called_once_with(require_rpm=False)
+                passwords.assert_called_once_with(self.mapping)
+                handler.assert_called_once_with(self.mapping, {})
+                scan.assert_not_called()
+
+    def test_update_modes_require_rpm_before_network_activity(self):
+        for choice in ("1", "2", "4", "5"):
+            with self.subTest(choice=choice), \
+                 patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)]), \
+                 patch.object(fleet.os, "geteuid", return_value=1000), \
+                 patch("builtins.input", return_value=choice) as menu_input, \
+                 patch.object(fleet, "find_files", side_effect=SystemExit("Missing RPM")) as files, \
+                 patch.object(fleet, "scan_networks") as scan, \
+                 patch.object(fleet, "load_passwords") as passwords, \
+                 redirect_stdout(StringIO()):
+                with self.assertRaisesRegex(SystemExit, "Missing RPM"):
+                    fleet.main()
+                files.assert_called_once_with(require_rpm=True)
+                menu_input.assert_called_once_with("Выбор: ")
+                scan.assert_not_called()
+                passwords.assert_not_called()
 
 
 class EasySetupTests(unittest.TestCase):

@@ -63,4 +63,4 @@ else
     .venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else "Требуется Python 3.8 или новее")'
     .venv/bin/python -m pip install -r requirements.txt
 fi
-printf '\nПодготовка завершена.\n1. Заполните настройки и положите DST в local/dst (или укажите свою папку).\n2. ./run.sh --check-config — локальная проверка без подключения к АРМ.\n3. ./run.sh — аудит; ./run.sh --apply — меню управления.\n'
+printf '\nПодготовка завершена.\n1. Заполните настройки и положите DST в local/dst (или укажите свою папку).\n2. ./run.sh --check-config — локальная проверка без подключения к АРМ.\n3. ./run.sh — меню управления; ./run.sh --audit — аудит всех сетей без установки.\n'

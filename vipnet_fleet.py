@@ -392,16 +392,27 @@ def scan_networks(network_strings):
     return sorted(all_hosts, key=ipaddress.ip_address)
 
 
-def choose_hosts():
-    print("\n1 — Один АРМ (IP вручную)")
-    print("2 — Все настроенные сети: " + ", ".join(DEFAULT_NETWORKS))
-    print("3 — Восстановить DST на одном АРМ (IP + номер Client_N, без RPM и deletekeys)")
-    print("4 — Произвольная подсеть (CIDR)")
-    print("5 — Повторить только ошибки из последнего итогового CSV (не всю сеть)")
-    print("6 — ВРУЧНУЮ назначить конкретный DST одному IP (исправить дубликат ViPNet)")
-    print("7 — АУДИТ всех настроенных сетей (ViPNet, контрольный узел, Сервис; без установки)")
+def choose_operation():
+    print("\nВыберите действие:")
+    print("1 — Обновление одного АРМ (IP вручную)")
+    print("2 — Массовое обновление: " + ", ".join(DEFAULT_NETWORKS))
+    print("3 — Восстановление DST на одном АРМ (IP + номер Client_N, без RPM и deletekeys)")
+    print("4 — Обновление выбранной подсети (CIDR)")
+    print("5 — Повторить только ошибки из последнего итогового CSV")
+    print("6 — Назначить конкретный DST одному IP (исправить дубликат ViPNet)")
+    print("7 — Аудит всех настроенных сетей (ViPNet, контрольный узел, сервис; без установки)")
     print("0 — Выход")
-    c = input("Выбор: ").strip()
+    while True:
+        try:
+            choice = input("Выбор: ").strip()
+        except EOFError:
+            sys.exit("Для меню нужен ввод. Для аудита без выбора пункта используйте --audit.")
+        if choice in {"0", "1", "2", "3", "4", "5", "6", "7"}:
+            return choice
+        print("Неверный выбор. Введите номер от 0 до 7.")
+
+
+def choose_hosts(c):
     if c == "3":
         return None, False
     if c == "6":
@@ -468,7 +479,7 @@ def choose_hosts():
         for ip in hosts:
             print(f'  {ip}')
         return hosts, True
-    sys.exit("Выход")
+    raise ValueError(f"Неизвестный режим: {c}")
 
 
 def ssh_fingerprint(key):
@@ -1856,7 +1867,8 @@ def main():
     parser = argparse.ArgumentParser(description="Аудит и управляемое обновление ViPNet DST")
     parser.add_argument("--config", help="локальные настройки: по умолчанию conf/settings.ini (или прежний config.local.json)")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--apply", action="store_true", help="открыть меню изменяющих операций (с подтверждением)")
+    mode.add_argument("--apply", action="store_true", help="открыть меню (совместимость со старой версией; меню и так по умолчанию)")
+    mode.add_argument("--audit", action="store_true", help="сразу начать аудит всех настроенных сетей без установки")
     mode.add_argument("--check-config", action="store_true", help="проверить локальные настройки и файлы без подключения к АРМ")
     args = parser.parse_args()
     if os.geteuid() == 0:
@@ -1869,8 +1881,8 @@ def main():
         sys.exit(str(exc))
     title("ViPNet Fleet | ИНВЕНТАРИЗАЦИЯ И ОБНОВЛЕНИЕ")
     print(f"Настройки: {config_path}")
-    mapping, rpm = find_files(require_rpm=args.apply)
     if args.check_config:
+        mapping, rpm = find_files(require_rpm=False)
         credentials, _ = load_passwords(mapping)
         eligible = sum(1 for number in mapping if number in credentials and credential_allowed(credentials[number]))
         print(f"Подсетей: {len(DEFAULT_NETWORKS)}; найдено DST: {len(mapping)}; допущено по паролям: {eligible}")
@@ -1879,10 +1891,20 @@ def main():
         if not rpm or eligible != len(mapping):
             print("ВНИМАНИЕ: не все локальные файлы готовы для обновления. Проверьте RPM и таблицу паролей.")
         return
-    credentials, credentials_path = load_passwords(mapping) if args.apply else ({}, None)
+    choice = "7" if args.audit else choose_operation()
+    if choice == "0":
+        print("Выход.")
+        return
+    # Проверяем локальные файлы только после выбора операции, до любых подключений.
+    needs_rpm = choice in {"1", "2", "4", "5"}
+    mapping, rpm = find_files(require_rpm=needs_rpm)
+    credentials, _ = load_passwords(mapping) if choice != "7" else ({}, None)
     print(f"DST: {len(mapping)} файлов из {DST_DIR}")
-    print(f"RPM: {rpm}")
-    hosts, bulk = choose_hosts() if args.apply else (scan_networks(DEFAULT_NETWORKS), "audit")
+    if needs_rpm:
+        print(f"RPM: {rpm}")
+    else:
+        print("RPM для выбранной операции не нужен.")
+    hosts, bulk = choose_hosts(choice)
     if hosts is None:
         repair_dst_mode(mapping, credentials)
         return
