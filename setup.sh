@@ -29,7 +29,7 @@ else
     fi
     if [ ! -e conf/dst-passwords.csv ] && [ ! -L conf/dst-passwords.csv ]; then
         (set -C; cat conf/dst-passwords.example.csv > conf/dst-passwords.csv)
-        echo 'Создан conf/dst-passwords.csv — заполните пароли DST, если нужен режим обновления.'
+        echo 'Создан conf/dst-passwords.csv — два столбца: номер клиента и сверенный пароль DST.'
     else
         echo 'conf/dst-passwords.csv уже существует; не изменён.'
     fi

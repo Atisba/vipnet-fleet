@@ -132,29 +132,42 @@ def load_passwords(mapping):
     creds = {}
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter=";")
-        required = {"client_id", "dst_file", "password", "source_pdf", "review_status"}
-        if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
-            sys.exit("Некорректные заголовки CSV таблицы паролей")
+        simple_fields = {"client_id", "password"}
+        legacy_fields = {"client_id", "dst_file", "password", "source_pdf", "review_status"}
+        fieldnames = reader.fieldnames or []
+        fields = set(fieldnames)
+        simple = fields == simple_fields and len(fieldnames) == len(simple_fields)
+        legacy = legacy_fields.issubset(fields) and len(fieldnames) == len(fields)
+        if not (simple or legacy):
+            sys.exit("Некорректные заголовки CSV таблицы паролей. Используйте client_id;password "
+                     "или прежний формат из пяти колонок.")
+        required = simple_fields if simple else legacy_fields
         for line, row in enumerate(reader, 2):
             if None in row or any(row.get(key) is None for key in required):
                 sys.exit(f"В строке {line} CSV неверное число столбцов")
-            try:
-                no = str(int(row["client_id"]))
-            except (TypeError, ValueError):
-                sys.exit(f"Неверный client_id в CSV, строка {line}")
+            raw_no = row["client_id"].strip()
+            if not re.fullmatch(r"[0-9]+", raw_no) or int(raw_no) == 0:
+                sys.exit(f"Неверный client_id в CSV, строка {line}; нужен номер из имени DST")
+            no = str(int(raw_no))
             if no in creds:
                 sys.exit(f"Дублирующийся client_id {no} в CSV")
-            dst_file = mapping[no].name if no in mapping else f"{DST_PREFIX}{no}.dst"
-            if row["dst_file"].strip().lower() != dst_file.lower():
-                sys.exit(f"ID и имя DST не совпадают в CSV, строка {line}")
+            if legacy:
+                dst_file = mapping[no].name if no in mapping else f"{DST_PREFIX}{no}.dst"
+                if row["dst_file"].strip().lower() != dst_file.lower():
+                    sys.exit(f"ID и имя DST не совпадают в CSV, строка {line}")
             password = row["password"]
             if not password or not re.fullmatch(r"[a-zA-Z0-9]{14}", password):
                 sys.exit(f"Пароль в строке {line} не отвечает ожидаемому формату (14 латинских букв/цифр)")
+            # Короткий CSV предназначен исключительно для уже сверенных
+            # паролей. В старом формате отметка проверки сохраняет значение.
             creds[no] = {
                 "password": password,
-                "source_pdf": row["source_pdf"].strip(),
-                "review_status": row["review_status"].strip(),
+                "source_pdf": "двухколоночная таблица паролей" if simple else row["source_pdf"].strip(),
+                "review_status": "ПРОВЕРЕНО" if simple else row["review_status"].strip(),
             }
+    if simple:
+        print("Формат два столбца: внесённые пароли считаются сверенными администратором. "
+              "Не используйте здесь непроверенные результаты распознавания PDF.")
     print(f"Таблица паролей: {len(creds)} записей ({path}). Значения скрыты.")
     unknown = set(creds) - set(mapping)
     if unknown:

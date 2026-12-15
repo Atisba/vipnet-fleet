@@ -150,6 +150,45 @@ class FleetTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             fleet.load_passwords(self.mapping)
 
+    def test_simple_password_csv_uses_client_number_and_hides_password(self):
+        path = self.dst / fleet.PASSWORD_CSV_NAME
+        path.write_text("client_id;password\n00123;0123456789ABCD\n", encoding="utf-8-sig")
+        path.chmod(0o600)
+        with redirect_stdout(StringIO()) as output:
+            credentials, found = fleet.load_passwords(self.mapping)
+        self.assertEqual(found, path)
+        self.assertEqual(credentials["123"]["password"], "0123456789ABCD")
+        self.assertTrue(fleet.credential_allowed(credentials["123"]))
+        self.assertNotIn("0123456789ABCD", output.getvalue())
+        self.assertIn("считаются сверенными", output.getvalue())
+
+    def test_legacy_unverified_password_is_still_blocked(self):
+        path = self.dst / fleet.PASSWORD_CSV_NAME
+        path.write_text("client_id;dst_file;password;source_pdf;review_status\n123;EXAMPLE_Client_123.dst;0123456789ABCD;example;НЕ ПРОВЕРЕНО\n")
+        path.chmod(0o600)
+        credentials, _ = fleet.load_passwords(self.mapping)
+        self.assertFalse(fleet.credential_allowed(credentials["123"]))
+
+    def test_simple_password_csv_rejects_bad_rows(self):
+        path = self.dst / fleet.PASSWORD_CSV_NAME
+        path.touch(mode=0o600)
+        for body in ("123;0123456789ABCD\n0123;0123456789ABCD\n",
+                     "123\n", "123;too-short\n", "0;0123456789ABCD\n",
+                     "-123;0123456789ABCD\n", "192.168.56.2;0123456789ABCD\n",
+                     "123;0123456789ABCD;extra\n"):
+            with self.subTest(body=body):
+                path.write_text("client_id;password\n" + body)
+                with self.assertRaises(SystemExit) as exc:
+                    fleet.load_passwords(self.mapping)
+                self.assertNotIn("0123456789ABCD", str(exc.exception))
+
+    def test_incomplete_legacy_csv_is_not_treated_as_verified(self):
+        path = self.dst / fleet.PASSWORD_CSV_NAME
+        path.write_text("client_id;password;review_status\n123;0123456789ABCD;НЕ ПРОВЕРЕНО\n")
+        path.chmod(0o600)
+        with self.assertRaisesRegex(SystemExit, "Некорректные заголовки"):
+            fleet.load_passwords(self.mapping)
+
     def test_control_node_details_and_missing_node(self):
         output = "AABB0001 server* 192.0.2.1 Test gateway\n"
         nodes = fleet.parse_vipnet_nodes(output)
@@ -645,6 +684,7 @@ class EasySetupTests(unittest.TestCase):
         passwords = self.conf / "dst-passwords.csv"
         self.assertEqual(self.ini.read_bytes(), (self.conf / "settings.example.ini").read_bytes())
         self.assertEqual(passwords.read_bytes(), (self.conf / "dst-passwords.example.csv").read_bytes())
+        self.assertEqual(passwords.read_text(), "client_id;password\n")
         self.assertEqual(self.ini.stat().st_mode & 0o777, 0o600)
         self.assertEqual(passwords.stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.root / "local/dst").is_dir())

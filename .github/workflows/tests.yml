@@ -17,6 +17,8 @@ jobs:
             os: ubuntu-latest
           - python-version: '3.12'
             os: ubuntu-latest
+          - python-version: '3.14'
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
