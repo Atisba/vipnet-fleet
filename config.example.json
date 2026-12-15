@@ -1,0 +1,17 @@
+{
+  "dst_dir": "./local/dst",
+  "dst_prefix": "EXAMPLE_Client_",
+  "networks": [],
+  "key_issued_cutoff": "2025-01-01",
+  "control_node_id": "",
+  "control_node_name": "",
+  "control_node_ip": "",
+  "service_host": "",
+  "rpm_name": "vipnetclient-gui_gost_x86-64_5.0.0-7877.rpm",
+  "password_csv_name": "vipnet_dst_credentials.csv",
+  "ssh_user": "user",
+  "ssh_port": 22,
+  "allow_new_host_keys": false,
+  "allow_unverified_passwords": false,
+  "allow_changed_prefix": false
+}
