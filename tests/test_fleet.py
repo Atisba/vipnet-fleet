@@ -1,4 +1,5 @@
 import json
+import csv
 import os
 import tempfile
 import shutil
@@ -8,7 +9,7 @@ from contextlib import contextmanager, redirect_stdout
 from datetime import date
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, MagicMock
 
 import vipnet_fleet as fleet
 
@@ -245,7 +246,7 @@ class FleetTests(unittest.TestCase):
 
     def test_audit_with_host_returns_report_without_update(self):
         item = dict(self.item, service_before_status="", status="OK",
-                    dst=self.mapping["123"].name, name_changed=False, outcome="")
+                    dst=self.mapping["123"].name, name_changed=False, outcome="", ssh_fingerprint="")
         with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path), "--audit"]), \
              patch.object(fleet.os, "geteuid", return_value=1000), \
              patch.object(fleet, "scan_networks", return_value=[item["ip"]]), \
@@ -259,9 +260,9 @@ class FleetTests(unittest.TestCase):
              patch("builtins.input") as menu_input, \
              redirect_stdout(StringIO()):
             fleet.main()
-            inspect.assert_called_once_with(item["ip"], "", self.mapping)
+            inspect.assert_called_once_with(item["ip"], "", self.mapping, audit=True)
             report.assert_called_once_with([item], "inventory")
-            final_report.assert_called_once_with([item])
+            final_report.assert_called_once_with([item], "audit")
             passwords.assert_called_once()
             dst_passwords.assert_not_called()
             update.assert_not_called()
@@ -300,6 +301,312 @@ class FleetTests(unittest.TestCase):
                 menu_input.assert_called_once_with("Выбор: ")
                 scan.assert_not_called()
                 passwords.assert_not_called()
+
+    def test_empty_info_fields_do_not_consume_next_line(self):
+        empty = "Host name:\nHost ID:   \nKeys issued on:\nVPN status: Off\n"
+        self.assertEqual(fleet.get_vipnet_field(empty, "Host name"), "")
+        self.assertEqual(fleet.get_vipnet_field(empty, "Host ID"), "")
+        self.assertIsNone(fleet.parse_keys_issued_on(empty))
+        self.assertEqual(fleet.get_vipnet_field("Host ID  AABBCCDD\r\n", "Host ID"), "AABBCCDD")
+        self.assertIsNone(fleet.parse_keys_issued_on(info() + "Keys issued on:\n"))
+
+    def test_incomplete_credential_row_is_a_local_error(self):
+        path = self.dst / fleet.PASSWORD_CSV_NAME
+        path.write_text("client_id;dst_file;password;source_pdf;review_status\n123;EXAMPLE_Client_123.dst;0123456789ABCD\n")
+        path.chmod(0o600)
+        with self.assertRaisesRegex(SystemExit, "строке 2"):
+            fleet.load_passwords(self.mapping)
+
+    def test_retry_legacy_report_excludes_critical_and_outside_scope(self):
+        with patch.object(fleet.Path, "cwd", return_value=self.base), redirect_stdout(StringIO()):
+            old = self.base / "vipnet_2026_final_test.csv"
+            old.write_text("ip;outcome;client_id\n192.168.56.2;ОШИБКА ROOT;123\n"
+                           "192.168.56.3;ОШИБКА;124\n192.168.56.3;КЛЮЧИ НЕ УСТАНОВЛЕНЫ;124\n"
+                           "192.168.56.4;ПРОВЕРИТЬ КЛЮЧИ/VPN;125\n"
+                           "192.168.57.5;ОШИБКА;126\n")
+            (self.base / "vipnet_fleet_audit_test.csv").write_text("ip;outcome;client_id\n192.168.56.5;КЛЮЧИ СТАРШЕ ПОРОГА;123\n")
+            self.assertEqual(fleet.choose_hosts("5"), (["192.168.56.2"], True))
+            self.assertEqual(fleet.last_report_matches_for_client("123", "192.168.56.2"), ["192.168.56.5"])
+
+    def test_single_and_subnet_menu(self):
+        with patch("builtins.input", return_value="192.168.56.2"), patch.object(fleet, "scan_networks") as scan:
+            self.assertEqual(fleet.choose_hosts("1"), (["192.168.56.2"], False))
+            scan.assert_not_called()
+        with patch("builtins.input", return_value="192.168.56.0/28"), \
+             patch.object(fleet, "scan_networks", return_value=["192.168.56.2"]) as scan:
+            self.assertEqual(fleet.choose_hosts("4"), (["192.168.56.2"], True))
+            scan.assert_called_once_with(("192.168.56.0/28",))
+
+    def test_o_to_zero_retry_only_on_wrong_password(self):
+        with patch.object(fleet, "install_dst_with_password", side_effect=[(1, "Wrong password"), (0, "OK")]) as install:
+            self.assertEqual(fleet.install_dst_with_o0_retry(None, "test.dst", "O123456789ABCD"), (0, "OK", True))
+            self.assertEqual(install.call_args_list[1].args[2], "0123456789ABCD")
+        with patch.object(fleet, "install_dst_with_password", return_value=(1, "Other error")) as install:
+            self.assertEqual(fleet.install_dst_with_o0_retry(None, "test.dst", "O123456789ABCD"), (1, "Other error", False))
+            self.assertEqual(install.call_count, 1)
+
+    def simulate_update(self, tty_results, installed_info=None, root_ok=True, install_result=(0, "", False)):
+        """Synthetic full command flow, without executing a single remote command."""
+        item = dict(self.item)
+        ssh = Mock()
+        commands = []
+        fresh = info()
+        result_info = installed_info if installed_info is not None else (
+            info("2025-01-02") + "Keys have been installed and verified\nVPN status: On\n")
+        remote_info = iter([(0, fresh), (0, result_info)])
+
+        @contextmanager
+        def connection(*args):
+            yield ssh, 0, fresh
+
+        def run(ssh_arg, command, **kwargs):
+            commands.append(command)
+            if command.startswith("rpm -qp"):
+                return 0, "vipnetclient-gui_gost 5.0.0-7877 x86_64"
+            if command == "vipnetclient --version":
+                return 0, "5.0.0-7877"
+            if command == "LC_ALL=C vipnetclient info":
+                return next(remote_info)
+            if command == "vipnetclient deletekeys --skip-accept":
+                return 0, ""
+            self.fail("Unexpected command: " + command)
+
+        nodes = {"AABB0001": {"type": "server*", "name": "Test gateway", "access_ip": "192.0.2.1"}}
+        with patch.object(fleet, "connect_for_update", connection), \
+             patch.object(fleet, "run", side_effect=run), \
+             patch.object(fleet, "read_vipnet_nodes", return_value=nodes), \
+             patch.object(fleet, "check_su_root", return_value=(root_ok, "su failed")), \
+             patch.object(fleet, "stage_files", return_value=["/tmp/vipnet-fleet.ABCDEFGH/test.rpm", "/tmp/vipnet-fleet.ABCDEFGH/test.dst"]) as stage, \
+             patch.object(fleet, "run_tty", side_effect=tty_results) as tty, \
+             patch.object(fleet, "install_dst_with_o0_retry", return_value=install_result) as install, \
+             patch.object(fleet, "check_service", return_value=True), \
+             patch.object(fleet, "cleanup_staged_files") as cleanup, \
+             redirect_stdout(StringIO()):
+            result, reason = fleet.update_one(item, "", "", "0123456789ABCD", Path("test.rpm"), self.mapping)
+        return result, reason, item, commands, tty.call_args_list, stage, install, cleanup
+
+    def test_successful_update_apt_flow(self):
+        result, _, item, commands, tty, stage, install, cleanup = self.simulate_update([(0, ""), (0, "")])
+        self.assertIs(result, True)
+        self.assertTrue(item["keys_fully_verified"])
+        self.assertEqual(item["new_keys_issued_on"], "2025-01-02")
+        self.assertIn("apt-get -s install", tty[0].args[1])
+        self.assertIn("apt-get install -y", tty[1].args[1])
+        self.assertEqual(commands.count("vipnetclient deletekeys --skip-accept"), 1)
+        stage.assert_called_once()
+        install.assert_called_once()
+        cleanup.assert_called_once()
+
+    def test_successful_update_rpm_fallback_flow(self):
+        result, _, _, commands, tty, _, install, _ = self.simulate_update([(1, "unmet dependencies"), (0, ""), (0, "")])
+        self.assertIs(result, True)
+        self.assertIn("rpm -Uvh --test", tty[1].args[1])
+        self.assertIn("rpm -Uvh ", tty[2].args[1])
+        self.assertNotIn("--nodeps", tty[2].args[1])
+        self.assertEqual(commands.count("vipnetclient deletekeys --skip-accept"), 1)
+        install.assert_called_once()
+
+    def test_update_dependency_failure_never_deletes_keys(self):
+        result, _, item, commands, _, _, install, _ = self.simulate_update([(1, "unmet dependencies"), (1, "failed dependencies")])
+        self.assertIsNone(result)
+        self.assertFalse(item.get("keys_deletion_started"))
+        self.assertNotIn("vipnetclient deletekeys --skip-accept", commands)
+        install.assert_not_called()
+
+    def test_update_root_failure_never_stages_or_deletes(self):
+        result, _, item, commands, _, stage, install, _ = self.simulate_update([], root_ok=False)
+        self.assertEqual(result, "root-auth")
+        self.assertFalse(item.get("keys_deletion_started"))
+        stage.assert_not_called()
+        install.assert_not_called()
+
+    def test_update_install_failure_remains_critical(self):
+        result, _, item, _, _, _, _, cleanup = self.simulate_update([(0, ""), (0, "")], install_result=(1, "Wrong password", False))
+        self.assertIs(result, False)
+        self.assertTrue(item["keys_deletion_started"])
+        self.assertFalse(item.get("keys_install_command_ok"))
+        cleanup.assert_not_called()
+
+    def test_update_requires_valid_final_host_id(self):
+        final = info("2025-01-02", host_id="") + "Keys have been installed and verified\nVPN status: On\n"
+        result, _, item, _, _, _, _, cleanup = self.simulate_update([(0, ""), (0, "")], installed_info=final)
+        self.assertIs(result, False)
+        self.assertTrue(item["keys_install_command_ok"])
+        self.assertFalse(item.get("keys_fully_verified"))
+        cleanup.assert_not_called()
+
+    def simulate_single_dst(self, mode, before_rc, before, confirm="да", install_result=(0, "", False)):
+        ssh = Mock()
+        ssh_context = MagicMock()
+        ssh_context.__enter__.return_value = ssh
+        ssh_context.__exit__.return_value = False
+        creds = {"123": {"password": "0123456789ABCD", "source_pdf": "example", "review_status": "ПРОВЕРЕНО"}}
+        final = info("2025-01-02") + "Keys have been installed and verified\nVPN status: On\n"
+        outputs = iter([(before_rc, before), (before_rc, before), (0, final)] if mode == "6" else [(before_rc, before), (0, final)])
+        commands = []
+
+        def run(ssh_arg, command, **kwargs):
+            commands.append(command)
+            if command == "hostname":
+                return 0, "test-host"
+            if "--version" in command:
+                return 0, "5.0.0-7877"
+            if "vipnetclient info" in command:
+                return next(outputs)
+            if "deletekeys" in command:
+                return 0, ""
+            self.fail("Unexpected command: " + command)
+
+        handler = fleet.manual_assign_dst_mode if mode == "6" else fleet.repair_dst_mode
+        with patch("builtins.input", side_effect=["192.168.56.2", "123", confirm]), \
+             patch.object(fleet.getpass, "getpass", return_value=""), \
+             patch.object(fleet, "connect", return_value=ssh_context), \
+             patch.object(fleet, "ssh_fingerprint", return_value="SHA256:test"), \
+             patch.object(fleet, "run", side_effect=run), \
+             patch.object(fleet, "stage_files", return_value=["/tmp/vipnet-fleet.ABCDEFGH/test.dst"]) as stage, \
+             patch.object(fleet, "install_dst_with_o0_retry", return_value=install_result) as install, \
+             patch.object(fleet, "verify_control_node", return_value=(True, "Test gateway")), \
+             patch.object(fleet, "read_vipnet_nodes", return_value={}), \
+             patch.object(fleet, "check_service", return_value=True), \
+             patch.object(fleet, "cleanup_staged_files") as cleanup, \
+             patch.object(fleet, "export_report") as report, \
+             patch.object(fleet, "last_report_matches_for_client", return_value=[]), \
+             redirect_stdout(StringIO()):
+            handler(self.mapping, creds)
+        row = report.call_args.args[0][0] if report.called else {}
+        return row, commands, stage, install, cleanup
+
+    def test_repair_empty_fields_installs_without_delete_or_rpm(self):
+        row, commands, stage, install, cleanup = self.simulate_single_dst("3", 0, "Host name:\nHost ID:\nVPN status: Off\n")
+        self.assertEqual(row["outcome"], "ВОССТАНОВЛЕНО")
+        self.assertEqual(row["new_keys_issued_on"], "2025-01-02")
+        self.assertFalse(row["keys_issued_on"])
+        self.assertFalse(any("deletekeys" in c or "rpm" in c for c in commands))
+        stage.assert_called_once()
+        install.assert_called_once()
+        cleanup.assert_called_once()
+
+    def test_repair_existing_keys_or_failed_info_is_read_only(self):
+        for rc, before in ((0, info()), (1, "Command failed"), (0, "")):
+            with self.subTest(rc=rc):
+                row, commands, stage, install, _ = self.simulate_single_dst("3", rc, before)
+                self.assertIn("ПРЕРВАНО", row["status"])
+                stage.assert_not_called()
+                install.assert_not_called()
+
+    def test_manual_assign_replaces_mismatched_client_even_if_current(self):
+        before = info("2025-01-02", node="EXAMPLE_Client_124") + "Keys have been installed and verified\nVPN status: On\n"
+        row, commands, stage, install, cleanup = self.simulate_single_dst("6", 0, before)
+        self.assertEqual(row["outcome"], "НАЗНАЧЕНО")
+        self.assertEqual(row["previous_client_id"], "124")
+        self.assertEqual(row["client_id"], "123")
+        self.assertEqual(sum("deletekeys" in c for c in commands), 1)
+        self.assertFalse(any("rpm" in c for c in commands))
+        stage.assert_called_once()
+        install.assert_called_once()
+        cleanup.assert_called_once()
+
+    def test_manual_assign_decline_does_not_stage(self):
+        before = info() + "Keys have been installed and verified\nVPN status: On\n"
+        row, commands, stage, install, _ = self.simulate_single_dst("6", 0, before, confirm="нет")
+        self.assertEqual(row["outcome"], "НЕ ЗАПУЩЕНО")
+        stage.assert_not_called()
+        install.assert_not_called()
+        self.assertFalse(any("deletekeys" in c for c in commands))
+
+    def test_bulk_update_continues_and_checkpoint_excludes_critical_on_retry(self):
+        second = dict(self.item, ip="192.168.56.3", client_id="124", host_id="AABBCCEE",
+                      node="EXAMPLE_Client_124", info=info(node="EXAMPLE_Client_124", host_id="AABBCCEE"))
+        rows = [dict(item, status="OK", service_before_status="", name_changed=False, dst="test.dst",
+                     ssh_fingerprint="", outcome="") for item in (self.item, second)]
+        credentials = {number: {"password": "0123456789ABCD", "review_status": "ПРОВЕРЕНО"} for number in ("123", "124")}
+
+        def update(item, *args):
+            if item["client_id"] == "123":
+                item["keys_deletion_started"] = True
+                return False, "Synthetic install failure"
+            return True, "Synthetic success"
+
+        with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)]), \
+             patch.object(fleet.os, "geteuid", return_value=1000), \
+             patch("builtins.input", side_effect=["2", "да"]), \
+             patch.object(fleet.getpass, "getpass", return_value=""), \
+             patch.object(fleet, "find_files", return_value=(self.mapping, Path("test.rpm"))), \
+             patch.object(fleet, "load_passwords", return_value=(credentials, None)), \
+             patch.object(fleet, "scan_networks", return_value=[r["ip"] for r in rows]), \
+             patch.object(fleet, "inspect", side_effect=rows), \
+             patch.object(fleet, "update_one", side_effect=update) as update_mock, \
+             patch.object(fleet.Path, "cwd", return_value=self.base), redirect_stdout(StringIO()):
+            fleet.main()
+            self.assertEqual(update_mock.call_count, 2)
+            with (self.base / "vipnet_fleet_progress_latest.csv").open(encoding="utf-8-sig") as file:
+                self.assertEqual([r["outcome"] for r in csv.DictReader(file, delimiter=";")],
+                                 ["КЛЮЧИ НЕ УСТАНОВЛЕНЫ", "ОБНОВЛЕНО"])
+            with self.assertRaisesRegex(SystemExit, "нет ошибок"):
+                fleet.choose_hosts("5")
+
+
+    def test_service_ping_success_is_saved(self):
+        with patch.object(fleet, "run", side_effect=[(0, "192.0.2.10 STREAM test\n"),
+                                                      (0, "rtt min/avg/max/mdev = 1.0/2.5/4.0/1.5 ms\n")]):
+            item = {}
+            self.assertTrue(fleet.check_service(None, item, "before"))
+            self.assertEqual(item["service_before_ip"], "192.0.2.10")
+            self.assertEqual(item["service_before_rtt_ms"], "2.5")
+            self.assertEqual(item["service_before_status"], "ОТВЕЧАЕТ")
+
+    def test_audit_checks_control_node_even_on_old_keys(self):
+        ssh = MagicMock()
+        outputs = [(0, "test-host\nOS=altlinux 9\nx86_64\n/usr/bin/vipnetclient\n"), (0, info())]
+        with patch.object(fleet, "connect", return_value=ssh), \
+             patch.object(fleet, "ssh_fingerprint", return_value="SHA256:test"), \
+             patch.object(fleet, "run", side_effect=outputs), \
+             patch.object(fleet, "check_service", return_value=True), \
+             patch.object(fleet, "verify_control_node", return_value=(False, "missing")) as verify:
+            result = fleet.inspect(self.item["ip"], "", self.mapping, audit=True)
+            self.assertEqual(result["status"], "OK")
+            verify.assert_called_once()
+
+    def test_staged_file_requires_matching_checksum_and_private_permissions(self):
+        remote = "/tmp/vipnet-fleet.ABCDEFGH"
+        local = self.mapping["123"]
+        ssh = Mock()
+        sftp = ssh.open_sftp.return_value
+        sftp.stat.return_value.st_mode = 0o40700
+        digest = fleet.sha256_file(local)
+        with patch.object(fleet, "run", side_effect=[(0, remote), (0, digest + "  " + local.name)]):
+            self.assertEqual(fleet.stage_files(ssh, local), [remote + "/" + local.name])
+        sftp.chmod.assert_called_once_with(remote + "/" + local.name, 0o600)
+        with patch.object(fleet, "run", side_effect=[(0, remote), (0, "0" * 64)]):
+            with self.assertRaisesRegex(RuntimeError, "SHA256"):
+                fleet.stage_files(ssh, local)
+
+    def test_interrupted_bulk_writes_critical_report(self):
+        item = dict(self.item, status="OK", service_before_status="", name_changed=False,
+                    dst="test.dst", ssh_fingerprint="", outcome="")
+        creds = {"123": {"password": "0123456789ABCD", "review_status": "ПРОВЕРЕНО"}}
+
+        def interrupt(row, *args):
+            row["keys_deletion_started"] = True
+            raise KeyboardInterrupt
+
+        with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.config_path)]), \
+             patch.object(fleet.os, "geteuid", return_value=1000), \
+             patch("builtins.input", side_effect=["2", "да"]), \
+             patch.object(fleet.getpass, "getpass", return_value=""), \
+             patch.object(fleet, "find_files", return_value=(self.mapping, Path("test.rpm"))), \
+             patch.object(fleet, "load_passwords", return_value=(creds, None)), \
+             patch.object(fleet, "scan_networks", return_value=[item["ip"]]), \
+             patch.object(fleet, "inspect", return_value=item), \
+             patch.object(fleet, "update_one", side_effect=interrupt), \
+             patch.object(fleet.Path, "cwd", return_value=self.base), redirect_stdout(StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                fleet.main()
+            with (self.base / "vipnet_fleet_progress_latest.csv").open(encoding="utf-8-sig") as file:
+                self.assertEqual(next(csv.DictReader(file, delimiter=";"))["outcome"], "КЛЮЧИ НЕ УСТАНОВЛЕНЫ")
+            with self.assertRaisesRegex(SystemExit, "нет ошибок"):
+                fleet.choose_hosts("5")
+
 
 
 class EasySetupTests(unittest.TestCase):

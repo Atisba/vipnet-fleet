@@ -136,13 +136,15 @@ def load_passwords(mapping):
         if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
             sys.exit("Некорректные заголовки CSV таблицы паролей")
         for line, row in enumerate(reader, 2):
+            if None in row or any(row.get(key) is None for key in required):
+                sys.exit(f"В строке {line} CSV неверное число столбцов")
             try:
                 no = str(int(row["client_id"]))
             except (TypeError, ValueError):
                 sys.exit(f"Неверный client_id в CSV, строка {line}")
             if no in creds:
                 sys.exit(f"Дублирующийся client_id {no} в CSV")
-            dst_file = f"{DST_PREFIX}{no}.dst"
+            dst_file = mapping[no].name if no in mapping else f"{DST_PREFIX}{no}.dst"
             if row["dst_file"].strip().lower() != dst_file.lower():
                 sys.exit(f"ID и имя DST не совпадают в CSV, строка {line}")
             password = row["password"]
@@ -443,8 +445,9 @@ def choose_hosts(c):
         return hosts, True
     if c == "5":
         reports = list(Path.cwd().glob('vipnet_fleet_final_*.csv'))
+        reports.extend(Path.cwd().glob('vipnet_2026_final_*.csv'))
         if not reports:
-            sys.exit('В текущей папке нет итогового CSV vipnet_fleet_final_*.csv. '
+            sys.exit('В текущей папке нет итогового CSV обновления (vipnet_fleet_final_*.csv или vipnet_2026_final_*.csv). '
                      'Выбери режим 1 или 2.')
         report = max(reports, key=lambda p: (p.stat().st_mtime, p.name))
         # Нельзя выполнять штатное обновление на узле, где ключи удалены!
@@ -467,6 +470,7 @@ def choose_hosts(c):
                 if status in {'КЛЮЧИ НЕ УСТАНОВЛЕНЫ', 'ПРОВЕРИТЬ КЛЮЧИ/VPN'}:
                     critical.append((ip, row.get('client_id') or '?'))
         if critical:
+            ips.difference_update(ip for ip, _ in critical)
             print(C.paint('ВНИМАНИЕ: АРМ с возможным отсутствием ключей '
                           'не добавлены в повторное обновление:', C.BOLD + C.MAGENTA))
             for ip, number in critical:
@@ -642,7 +646,7 @@ def install_dst_with_o0_retry(ssh, remote_dst, password):
 
 def get_vipnet_field(info, field):
     """Читаем значение конкретного поля, а не ищем Client_N по всему выводу."""
-    m = re.search(r"(?im)^\s*" + re.escape(field) + r"\s*:?\s*(.*?)\s*$", info)
+    m = re.search(r"(?im)^[ \t]*" + re.escape(field) + r"(?:[ \t]*:[ \t]*|[ \t]+)([^\r\n]*?)[ \t]*\r?$", info)
     return m.group(1).strip() if m else ""
 
 
@@ -652,7 +656,7 @@ def parse_keys_issued_on(info):
     Нам нужен однозначный формат YYYY-MM-DD. Если поле отсутствует,
     невалидно или встречается неоднократно — обновление запрещено.
     """
-    matches = re.findall(r"(?im)^\s*Keys issued on\s*:?\s*(.*?)\s*$", info)
+    matches = re.findall(r"(?im)^[ \t]*Keys issued on(?:[ \t]*:[ \t]*|[ \t]+)([^\r\n]*?)[ \t]*\r?$", info)
     if len(matches) != 1:
         return None
     match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}:\d{2})?", matches[0].strip())
@@ -850,7 +854,7 @@ def extract_node_name(info, mapping):
     return number, "OK"
 
 
-def inspect(ip, ssh_password, mapping):
+def inspect(ip, ssh_password, mapping, audit=False):
     item = {"ip": ip, "hostname": "", "os": "", "version": "", "node": "", "host_id": "",
             "client_id": "", "dst": "", "name_changed": False, "status": "", "info": "",
             "ssh_fingerprint": "", "keys_issued_on": "", "new_keys_issued_on": "", "outcome": "", "error_detail": "",
@@ -884,8 +888,7 @@ def inspect(ip, ssh_password, mapping):
             if rc != 0:
                 item["status"] = f"Ошибка vipnetclient info ({rc})"
                 return item
-            m = re.search(r"(?im)^\s*Version\s*:?\s*(.+)$", info)
-            item["version"] = m.group(1).strip() if m else "не определена"
+            item["version"] = get_vipnet_field(info, "Version") or "не определена"
             number, status = extract_node_name(info, mapping)
             item["node"] = get_vipnet_field(info, "Host name") or "не определён"
             item["host_id"] = get_vipnet_field(info, "Host ID")
@@ -899,9 +902,10 @@ def inspect(ip, ssh_password, mapping):
             item["keys_issued_on"] = key_date
             item["status"] = date_status if status == "OK" else status
             # На АРМ с актуальными ключами проверяем контрольный узел без переустановки.
-            if status == "OK" and key_date and date_status.startswith("ПРОПУСК: ключи от"):
+            current_keys = status == "OK" and key_date and date_status.startswith("ПРОПУСК: ключи от")
+            if current_keys or (audit and re.fullmatch(r"[0-9a-fA-F]{8}", item["host_id"])):
                 control_ok, reason = verify_control_node(ssh, item, attempts=2)
-                if not control_ok:
+                if not control_ok and current_keys:
                     item["outcome"] = "ПРОВЕРИТЬ УЗЛЫ"
                     item["error_detail"] = reason
                     item["status"] = date_status + "; " + reason
@@ -1040,7 +1044,7 @@ def write_progress_checkpoint(rows):
     os.replace(temporary, path)
 
 
-def final_report(rows):
+def final_report(rows, report_name="final"):
     """Один итог по ВСЕМ обследованным IP, включая SSH-ошибки и пропущенные."""
     title("ИТОГОВЫЙ ОТЧЁТ ПО ВСЕМ АРМ")
     counts = {}
@@ -1049,7 +1053,7 @@ def final_report(rows):
         counts[outcome] = counts.get(outcome, 0) + 1
     order = ["ОБНОВЛЕНО", "ПРОПУЩЕНО", "ПРОВЕРИТЬ УЗЛЫ", "КОНФЛИКТ VIPNET ID", "НЕТ ДОСТУПА", "НЕ ПОДОШЁЛ",
              "ОШИБКА", "ОШИБКА ROOT", "ОШИБКА ЗАВИСИМОСТЕЙ", "КЛЮЧИ НЕ УСТАНОВЛЕНЫ",
-             "ПРОВЕРИТЬ КЛЮЧИ/VPN", "НЕ ЗАПУЩЕНО"]
+             "ПРОВЕРИТЬ КЛЮЧИ/VPN", "НЕ ЗАПУЩЕНО", "КЛЮЧИ СТАРШЕ ПОРОГА"]
     for name in order:
         count = counts.get(name, 0)
         if count:
@@ -1111,7 +1115,7 @@ def final_report(rows):
         for r in critical:
             print(C.paint(f"  {r['ip']} — Client_{r.get('client_id') or '?'}", C.BOLD + C.MAGENTA))
 
-    csv_path = export_report(rows, "final")
+    csv_path = export_report(rows, report_name)
     txt_path = csv_path.with_suffix(".txt")
     with private_text_file(txt_path, "utf-8") as fp:
         fp.write("ViPNet Fleet — итог обработки АРМ\n")
@@ -1196,7 +1200,7 @@ def stage_files(ssh, *files):
         if not local.is_file():
             raise FileNotFoundError(
                 f'Локальный файл исчез или недоступен: {local} '
-                '(возможно, синхронизация Яндекс.Диска)')
+                '(возможно, файл ещё не синхронизирован)')
 
     # mktemp -d атомарно создаёт уникальную директорию с правами 0700.
     # Запускается от SSH_USER, без su и без использования старого каталога.
@@ -1459,8 +1463,9 @@ def update_one(item, ssh_password, root_password, dst_password, rpm, mapping):
             item["keys_install_command_ok"] = True
             rc, after = run(ssh, "LC_ALL=C vipnetclient info", timeout=60)
             after_no, after_status = extract_node_name(after, mapping)
-            if rc != 0 or after_status != "OK" or after_no != number:
-                return False, "DST установлен, но финальная проверка имени не пройдена: " + after[-1000:]
+            if (rc != 0 or after_status != "OK" or after_no != number or
+                    not re.fullmatch(r"[0-9a-fA-F]{8}", get_vipnet_field(after, "Host ID"))):
+                return False, "DST установлен, но финальная проверка имени/Host ID не пройдена: " + after[-1000:]
             if "Keys have been installed and verified" not in after:
                 return False, "DST установлен, но проверка Keys не подтверждена: " + after[-900:]
             new_issued = parse_keys_issued_on(after)
@@ -1474,6 +1479,11 @@ def update_one(item, ssh_password, root_password, dst_password, rpm, mapping):
             if not re.match(r"(?i)^On(?:\s|$)", vpn_line.group(1).strip()):
                 return False, "DST и имя узла проверены, но VPN status не On: " + vpn_line.group(1).strip()
             item["keys_fully_verified"] = True
+            item["previous_client_id"] = number
+            item["previous_host_id"] = item["host_id"]
+            item["previous_node"] = item["node"]
+            item["host_id"] = get_vipnet_field(after, "Host ID")
+            item["node"] = get_vipnet_field(after, "Host name")
             print(C.paint(f"Проверяю контрольный узел (ID {CONTROL_NODE_ID}) через vipnetclient list --nodes...", C.BLUE))
             control_node_ok, control_node_reason = verify_control_node(ssh, item, before_nodes=before_nodes)
             print(colored_status("УСПЕХ: " + control_node_reason if control_node_ok else "ПРОВЕРИТЬ УЗЛЫ: " + control_node_reason))
@@ -1507,7 +1517,9 @@ def last_report_matches_for_client(number, current_ip):
     блокировка и НЕ доказательство актуального состояния сети.
     """
     files = list(Path.cwd().glob('vipnet_fleet_inventory_*.csv'))
-    files.extend(Path.cwd().glob('vipnet_fleet_final_*.csv'))
+    for pattern in ('vipnet_fleet_final_*.csv', 'vipnet_fleet_audit_*.csv',
+                    'vipnet_2026_inventory_*.csv', 'vipnet_2026_final_*.csv'):
+        files.extend(Path.cwd().glob(pattern))
     if not files:
         return []
     last = max(files, key=lambda f: (f.stat().st_mtime, f.name))
@@ -1560,6 +1572,7 @@ def manual_assign_dst_mode(mapping, credentials):
                 "operation_mode": "Ручное назначение DST по IP"})
     remote_dst = None
     keys_deleted = False
+    install_started = False
     keys_installed = False
     ssh_password = getpass.getpass(f"SSH-пароль {SSH_USER} (Enter — SSH-ключ): ")
     try:
@@ -1678,6 +1691,7 @@ def manual_assign_dst_mode(mapping, credentials):
                 print('Ключи отсутствуют; повторное удаление не выполняется.')
 
             print(C.paint('Устанавливаю выбранный DST под user...', C.BLUE))
+            install_started = True
             rc, out, retried = install_dst_with_o0_retry(ssh, remote_dst, cred['password'])
             if rc != 0:
                 row['outcome'] = 'КЛЮЧИ НЕ УСТАНОВЛЕНЫ'
@@ -1731,9 +1745,14 @@ def manual_assign_dst_mode(mapping, credentials):
                 cleanup_staged_files(ssh, remote_dst)
             except Exception:
                 print(C.paint('Не удалось очистить временный DST на АРМ.', C.YELLOW))
+    except KeyboardInterrupt:
+        row['outcome'] = ('ПРОВЕРИТЬ КЛЮЧИ/VPN' if keys_installed else
+                          'КЛЮЧИ НЕ УСТАНОВЛЕНЫ' if keys_deleted or install_started else 'НЕ ЗАПУЩЕНО')
+        row['status'] = 'Прервано пользователем; проверьте состояние АРМ.'
+        raise
     except Exception as exc:
         row['outcome'] = ('ПРОВЕРИТЬ КЛЮЧИ/VPN' if keys_installed
-                          else 'КЛЮЧИ НЕ УСТАНОВЛЕНЫ' if keys_deleted else 'ОШИБКА')
+                          else 'КЛЮЧИ НЕ УСТАНОВЛЕНЫ' if keys_deleted or install_started else 'ОШИБКА')
         row['status'] = type(exc).__name__ + ': ' + str(exc)[:600]
         print(colored_status('ОШИБКА: ' + row['status']))
     finally:
@@ -1777,10 +1796,13 @@ def repair_dst_mode(mapping, credentials):
     ssh_password = getpass.getpass(f"SSH-пароль {SSH_USER} (Enter — SSH-ключ): ")
     result = {"ip": ip, "hostname": "", "os": "", "version": "", "node": "",
               "host_id": "", "client_id": number, "dst": dst.name,
-              "keys_issued_on": "", "name_changed": False,
+              "keys_issued_on": "", "new_keys_issued_on": "", "name_changed": False,
+              "operation_mode": "Восстановление DST", "outcome": "",
               "ssh_fingerprint": "", "status": "", "control_node_status": "",
               "control_node_ip": "", "nodes_before": "", "nodes_after": "", "nodes_added": ""}
     remote_dst = None
+    install_started = False
+    install_ok = False
     try:
         with connect(ip, ssh_password) as ssh:
             result['ssh_fingerprint'] = ssh_fingerprint(ssh.get_transport().get_remote_server_key())
@@ -1802,30 +1824,40 @@ def repair_dst_mode(mapping, credentials):
             result['node'] = node
             if ('Keys have been installed and verified' in before or
                     host_id or node):
-                result['keys_issued_on'] = (parse_keys_issued_on(before) or '')
+                old_issued = parse_keys_issued_on(before)
+                result['keys_issued_on'] = old_issued.isoformat() if old_issued else ''
                 result['status'] = ('ПРЕРВАНО: на АРМ уже обнаружен установленный набор ключей; '
                                     'режим восстановления не перезаписывает его')
                 print(result['status'])
                 return
-            # Неполадки самой команды info (отличные от отсутствующих ключей)
-            # тоже выводим; важно, чтобы пользователь понимал основание действий.
+            if rc != 0 or not before.strip():
+                result['status'] = (f'ПРЕРВАНО: нет надёжного результата vipnetclient info (код {rc}); '
+                                    'отсутствие ключей не подтверждено. Проверьте АРМ вручную.')
+                result['outcome'] = 'НЕ ПОДОШЁЛ'
+                print(result['status'])
+                return
             print('Текущие ключи не обнаружены. Передаю только DST и проверяю SHA256...')
             remote_dst, = stage_files(ssh, dst)
             print('Устанавливаю DST под user с паролем из CSV...')
+            install_started = True
             rc, out, retried_o0 = install_dst_with_o0_retry(ssh, remote_dst, cred['password'])
             if rc != 0:
+                result['outcome'] = 'КЛЮЧИ НЕ УСТАНОВЛЕНЫ'
                 result['status'] = ('ОШИБКА установки DST'
                                     + (' (попытка O -> 0 тоже не помогла)' if retried_o0 else '')
                                     + ': ' + out[-1200:])
                 print(result['status'])
                 return
+            install_ok = True
+            result['outcome'] = 'ПРОВЕРИТЬ КЛЮЧИ/VPN'
             rc, info = run(ssh, 'LC_ALL=C vipnetclient info', timeout=60)
             got_no, got_status = extract_node_name(info, mapping)
             result['host_id'] = get_vipnet_field(info, 'Host ID')
             result['node'] = get_vipnet_field(info, 'Host name')
             issued = parse_keys_issued_on(info)
-            result['keys_issued_on'] = issued.isoformat() if issued else ''
+            result['new_keys_issued_on'] = issued.isoformat() if issued else ''
             if (rc != 0 or got_status != 'OK' or got_no != number or
+                    not re.fullmatch(r'[0-9a-fA-F]{8}', result['host_id']) or
                     'Keys have been installed and verified' not in info):
                 result['status'] = ('DST установлен командой, но проверка имени/ключей не прошла: ' + info[-800:])
                 print(result['status'])
@@ -1857,7 +1889,13 @@ def repair_dst_mode(mapping, credentials):
                 cleanup_staged_files(ssh, remote_dst)
             except Exception:
                 print('Внимание: временный DST остался на АРМ в /tmp/vipnet-fleet.*')
+    except KeyboardInterrupt:
+        result['outcome'] = ('ПРОВЕРИТЬ КЛЮЧИ/VPN' if install_ok else
+                             'КЛЮЧИ НЕ УСТАНОВЛЕНЫ' if install_started else 'НЕ ЗАПУЩЕНО')
+        result['status'] = 'Прервано пользователем; проверьте состояние АРМ.'
+        raise
     except Exception as exc:
+        result['outcome'] = ('ПРОВЕРИТЬ КЛЮЧИ/VPN' if install_ok else 'КЛЮЧИ НЕ УСТАНОВЛЕНЫ' if install_started else 'ОШИБКА')
         result['status'] = 'ОШИБКА / ПРОВЕРИТЬ ВРУЧНУЮ: ' + repr(exc)
         print(result['status'])
     finally:
@@ -1912,7 +1950,7 @@ def main():
         manual_assign_dst_mode(mapping, credentials)
         return
     if not hosts:
-        sys.exit("SSH-порт не найден. Проверь подсеть, порт 22 и настройки сети")
+        sys.exit(f"SSH-порт не найден. Проверь подсеть, порт {SSH_PORT} и настройки сети")
     title("ИНВЕНТАРИЗАЦИЯ SSH И ViPNet")
     if ALLOW_NEW_HOST_KEYS:
         print("SSH: включён TOFU; новые ключи сохраняются без независимой проверки.")
@@ -1921,7 +1959,7 @@ def main():
     ssh_password = getpass.getpass(f"SSH-пароль {SSH_USER} (Enter — только SSH-ключ): ")
     rows = []
     for index, ip in enumerate(hosts, 1):
-        item = inspect(ip, ssh_password, mapping)
+        item = inspect(ip, ssh_password, mapping, audit=(bulk == "audit"))
         rows.append(item)
         print(f"{C.paint(f'[{index}/{len(hosts)}]', C.BLUE)} {ip:<15} {item['hostname']:<22} "
               f"{item['node']:<43} {colored_status(item['status'])}")
@@ -1939,11 +1977,6 @@ def main():
     host_conflicts, client_conflicts = detect_vipnet_duplicates(rows)
     print_vipnet_duplicates(host_conflicts, client_conflicts)
     export_report(rows, "inventory")
-    if bulk == "audit":
-        # Режим без RPM/DST/су; только проверка, отчёты и диагностика.
-        final_report(rows)
-        print(C.paint("\nАУДИТ ЗАВЕРШЁН: ни один АРМ не изменён.", C.BOLD + C.GREEN))
-        return
     # Same SSH host key on distinct IPs often means cloned /etc/ssh/ssh_host_* keys,
     # but can also indicate a shared SSH endpoint or an interception of traffic.
     fingerprints = {}
@@ -1961,6 +1994,14 @@ def main():
             print(f"  {fp}: {len(ips)} IP ({preview})")
         print("Возможная причина — развёртывание ALT Linux из общего образа.")
         print("SSH-ключи на компьютерах скрипт не изменяет.")
+    if bulk == "audit":
+        # Аудит не заменяет итоговый отчёт обновления для пункта 5.
+        for item in rows:
+            if item["status"] == "OK" and not item.get("outcome"):
+                item["outcome"] = "КЛЮЧИ СТАРШЕ ПОРОГА"
+        final_report(rows, "audit")
+        print(C.paint("\nАУДИТ ЗАВЕРШЁН: ни один АРМ не изменён.", C.BOLD + C.GREEN))
+        return
     ready = [item for item in rows if item["status"] == "OK"
              and item.get("outcome") != "КОНФЛИКТ VIPNET ID"]
     # Один номер DST не должен соответствовать двум обнаруженным рабочим станциям.
@@ -2050,9 +2091,14 @@ def main():
         print(C.paint(f"\n[{i}/{len(ready)}] Обрабатываю {item['ip']} (Client_{number})", C.BOLD + C.BLUE), flush=True)
         # Отдельный обработчик ошибок на каждом хосте. Даже если узел оказался
         # без ключей, сохраняем исходный IP/Client_N и идём к следующему.
+        interrupted = False
         try:
             ok, message = update_one(item, ssh_password, root_password,
                                      dst_password, rpm, mapping)
+        except KeyboardInterrupt:
+            interrupted = True
+            ok = False
+            message = "Прервано пользователем; состояние АРМ требует проверки."
         except Exception as exc:
             ok = False
             message = "Необработанная ошибка на АРМ: " + repr(exc)
@@ -2084,6 +2130,9 @@ def main():
             write_progress_checkpoint(rows)
         except OSError as exc:
             print(C.paint(f"ВНИМАНИЕ: не удалось записать промежуточный CSV: {exc}", C.RED), flush=True)
+        if interrupted:
+            final_report(rows)
+            raise KeyboardInterrupt
     final_report(rows)
     print(C.paint("\nЗавершено: все доступные кандидаты обработаны. Проверь проблемные IP по отчёту.", C.BOLD + C.CYAN))
 
