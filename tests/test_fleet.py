@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import shutil
+import subprocess
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from datetime import date
@@ -187,6 +189,119 @@ class FleetTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 fleet.main()
             passwords.assert_not_called()
+            update.assert_not_called()
+
+
+class EasySetupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.conf = self.root / "conf"
+        self.conf.mkdir()
+        source = Path(__file__).resolve().parents[1]
+        for name in ("settings.example.ini", "dst-passwords.example.csv"):
+            shutil.copyfile(source / "conf" / name, self.conf / name)
+        shutil.copyfile(source / "setup.sh", self.root / "setup.sh")
+        self.ini = self.conf / "settings.ini"
+
+    def fill_ini(self):
+        sample = (self.conf / "settings.example.ini").read_text(encoding="utf-8")
+        values = {"dst_prefix": "TEST_Client_", "networks": "192.168.56.0/24, 192.168.57.0/24",
+                  "key_issued_cutoff": "2025-01-01", "control_node_id": "AABB0001",
+                  "control_node_name": "Test gateway", "control_node_ip": "192.0.2.1",
+                  "service_host": "service.example.invalid"}
+        for key, value in values.items():
+            sample = sample.replace(f"{key} =\n", f"{key} = {value}\n")
+        self.ini.write_text(sample, encoding="utf-8")
+        return sample
+
+    def run_setup(self):
+        return subprocess.run(["sh", str(self.root / "setup.sh"), "--init-only"], cwd=self.root,
+                              check=True, capture_output=True, text=True)
+
+    def test_setup_creates_private_files_and_is_idempotent(self):
+        self.run_setup()
+        passwords = self.conf / "dst-passwords.csv"
+        self.assertEqual(self.ini.read_bytes(), (self.conf / "settings.example.ini").read_bytes())
+        self.assertEqual(passwords.read_bytes(), (self.conf / "dst-passwords.example.csv").read_bytes())
+        self.assertEqual(self.ini.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(passwords.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.root / "local/dst").is_dir())
+        self.ini.write_text("local edit")
+        passwords.write_text("local edit")
+        self.run_setup()
+        self.assertEqual(self.ini.read_text(), "local edit")
+        self.assertEqual(passwords.read_text(), "local edit")
+
+    def test_legacy_config_preserved(self):
+        legacy = self.root / "config.local.json"
+        legacy.write_text("legacy")
+        self.run_setup()
+        self.assertEqual(legacy.read_text(), "legacy")
+        self.assertFalse(self.ini.exists())
+        self.assertEqual(fleet.resolve_config_path(directory=self.root), legacy)
+        self.ini.touch()
+        with self.assertRaises(ValueError):
+            fleet.resolve_config_path(directory=self.root)
+        self.assertEqual(fleet.resolve_config_path(explicit=legacy), legacy)
+
+    def test_no_config_instructs_setup(self):
+        with self.assertRaisesRegex(ValueError, "setup.sh"):
+            fleet.resolve_config_path(directory=self.root)
+
+    def test_unfilled_template_cannot_start(self):
+        self.run_setup()
+        with self.assertRaises(ValueError):
+            fleet.load_config(self.ini)
+
+    def test_commented_ini_loads_scope_and_safe_defaults(self):
+        self.fill_ini()
+        self.assertEqual(fleet.resolve_config_path(directory=self.root), self.ini)
+        fleet.load_config(self.ini)
+        self.assertEqual(fleet.DST_DIR, self.root / "local/dst")
+        self.assertEqual(fleet.CONFIG_DIR, self.conf)
+        self.assertEqual(fleet.DEFAULT_NETWORKS, ("192.168.56.0/24", "192.168.57.0/24"))
+        self.assertEqual(fleet.KEY_ISSUED_CUTOFF, date(2025, 1, 1))
+        self.assertFalse(fleet.ALLOW_NEW_HOST_KEYS)
+        self.assertFalse(fleet.ALLOW_UNVERIFIED_PASSWORDS)
+        self.assertFalse(fleet.ALLOW_CHANGED_PREFIX)
+
+    def test_bad_ini_values_fail_closed(self):
+        sample = self.fill_ini()
+        for value in (sample.replace("allow_new_host_keys = no", "allow_new_host_keys = maybe"),
+                      sample.replace("192.168.56.0/24, 192.168.57.0/24", "8.8.8.0/24"),
+                      sample + "\n[DEFAULT]\nssh_user=root\n",
+                      sample + "\npassword = test\n",
+                      sample.replace("ssh_port = 22", "ssh_port = 22\nssh_port = 23")):
+            with self.subTest(value=value[-100:]):
+                self.ini.write_text(value)
+                with self.assertRaises(ValueError):
+                    fleet.load_config(self.ini)
+
+    def test_password_csv_next_to_ini(self):
+        self.fill_ini()
+        fleet.load_config(self.ini)
+        passwords = self.conf / "dst-passwords.csv"
+        passwords.write_text("client_id;dst_file;password;source_pdf;review_status\n123;TEST_Client_123.dst;0123456789ABCD;example;ПРОВЕРЕНО\n")
+        passwords.chmod(0o600)
+        creds, path = fleet.load_passwords({"123": self.root / "local/dst/TEST_Client_123.dst"})
+        self.assertEqual(path, passwords)
+        self.assertTrue(fleet.credential_allowed(creds["123"]))
+
+    def test_check_config_does_not_connect_or_apply(self):
+        self.fill_ini()
+        with patch("sys.argv", ["vipnet_fleet.py", "--config", str(self.ini), "--check-config"]), \
+             patch.object(fleet.os, "geteuid", return_value=1000), \
+             patch.object(fleet, "find_files", return_value=({"123": Path("test.dst")}, None)), \
+             patch.object(fleet, "load_passwords", return_value=({}, None)), \
+             patch.object(fleet, "scan_networks") as scan, \
+             patch.object(fleet, "connect") as connect, \
+             patch.object(fleet, "update_one") as update, \
+             redirect_stdout(StringIO()):
+            fleet.main()
+            scan.assert_not_called()
+            connect.assert_not_called()
             update.assert_not_called()
 
 

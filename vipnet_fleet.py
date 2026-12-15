@@ -8,6 +8,7 @@
 """
 
 import argparse
+import configparser
 import json
 import base64
 import concurrent.futures
@@ -35,6 +36,7 @@ except ImportError:
 DST_DIR = Path("dst")
 RPM_NAME = "vipnetclient-gui_gost_x86-64_5.0.0-7877.rpm"
 PASSWORD_CSV_NAME = "vipnet_dst_credentials.csv"
+CONFIG_DIR = None
 DST_PREFIX = "EXAMPLE_Client_"
 SSH_USER = "user"
 SSH_PORT = 22
@@ -112,7 +114,8 @@ def load_passwords(mapping):
     """Читает подготовленную локальную таблицу. Пароли не печатает; передаёт по SSH при установке.
     В CSV ключом служит client_id; не IP и не предполагаемый порядковый номер АРМ.
     """
-    candidates = [Path(__file__).resolve().parent / PASSWORD_CSV_NAME, DST_DIR / PASSWORD_CSV_NAME]
+    candidates = ([CONFIG_DIR / PASSWORD_CSV_NAME] if CONFIG_DIR is not None else [])
+    candidates += [Path(__file__).resolve().parent / PASSWORD_CSV_NAME, DST_DIR / PASSWORD_CSV_NAME]
     existing = list(dict.fromkeys(f.resolve() for f in candidates if f.is_file()))
     if len(existing) > 1 and len({sha256_file(f) for f in existing}) > 1:
         sys.exit("НАЙДЕНЫ РАЗНЫЕ таблицы паролей!\n" + "\n".join(str(f) for f in existing)
@@ -120,7 +123,7 @@ def load_passwords(mapping):
     path = existing[0] if existing else None
     if path is None:
         print("ВНИМАНИЕ: таблица паролей не найдена. Инвентаризация доступна, обновление отключено.")
-        print("Положи " + PASSWORD_CSV_NAME + " в папку DST (или рядом со скриптом).")
+        print("Положи " + PASSWORD_CSV_NAME + " рядом с локальной конфигурацией или в папку DST.")
         return {}, None
     mode = stat.S_IMODE(path.stat().st_mode)
     if mode & 0o077:
@@ -163,14 +166,63 @@ ALLOW_UNVERIFIED_PASSWORDS = False
 ALLOW_CHANGED_PREFIX = False
 
 
+def resolve_config_path(explicit=None, directory=None):
+    """Новая INI по умолчанию, старый JSON — без обязательной миграции."""
+    if explicit is not None:
+        return Path(explicit).expanduser().resolve()
+    root = Path.cwd() if directory is None else Path(directory)
+    current, legacy = root / "conf/settings.ini", root / "config.local.json"
+    if current.exists() and legacy.exists():
+        raise ValueError("Найдены conf/settings.ini и config.local.json. Укажите нужный файл через --config, чтобы не смешать настройки.")
+    if current.exists():
+        return current.resolve()
+    if legacy.exists():
+        return legacy.resolve()
+    raise ValueError("Настройки ещё не созданы. Выполните ./setup.sh и заполните conf/settings.ini.")
+
+
+def read_config_data(path):
+    """INI с комментариями или прежний JSON; далее общая строгая проверка."""
+    if path.suffix.lower() == ".json":
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    if path.suffix.lower() != ".ini":
+        raise ValueError("Формат настроек должен быть .ini или .json")
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
+    parser.read_string(path.read_text(encoding="utf-8-sig"))
+    if parser.defaults():
+        raise ValueError("Секция DEFAULT не поддерживается")
+    sections = {
+        "files": {"dst_dir", "dst_prefix", "rpm_name", "password_csv_name"},
+        "network": {"networks", "ssh_user", "ssh_port"},
+        "verification": {"key_issued_cutoff", "control_node_id", "control_node_name", "control_node_ip", "service_host"},
+        "safety": {"allow_new_host_keys", "allow_unverified_passwords", "allow_changed_prefix"},
+    }
+    result = {}
+    for section in parser.sections():
+        if section not in sections:
+            raise ValueError(f"Неизвестный раздел [{section}]")
+        for key, value in parser.items(section, raw=True):
+            if key not in sections[section]:
+                raise ValueError(f"Неизвестное поле [{section}] {key}")
+            if key == "networks":
+                result[key] = [part.strip() for part in re.split(r"[,\n]", value) if part.strip()]
+            elif key == "ssh_port":
+                result[key] = int(value)
+            elif key.startswith("allow_"):
+                result[key] = parser.getboolean(section, key)
+            else:
+                result[key] = value
+    return result
+
+
 def load_config(path):
     """Загрузить обязательную локальную конфигурацию без секретов."""
-    global DST_DIR, RPM_NAME, PASSWORD_CSV_NAME, DST_PREFIX, SSH_USER, SSH_PORT
+    global DST_DIR, RPM_NAME, PASSWORD_CSV_NAME, DST_PREFIX, SSH_USER, SSH_PORT, CONFIG_DIR
     global KEY_ISSUED_CUTOFF, CONTROL_NODE_ID, CONTROL_NODE_NAME, CONTROL_NODE_ACCESS_IP, SERVICE_HOST
     global DEFAULT_NETWORKS, ALLOW_NEW_HOST_KEYS, ALLOW_UNVERIFIED_PASSWORDS, ALLOW_CHANGED_PREFIX
     path = Path(path).expanduser().resolve()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_config_data(path)
         if not isinstance(data, dict):
             raise ValueError("ожидается JSON-объект")
         required = {"dst_dir", "dst_prefix", "networks", "key_issued_cutoff", "control_node_id",
@@ -225,8 +277,9 @@ def load_config(path):
         allow_new = flag("allow_new_host_keys")
         allow_unverified = flag("allow_unverified_passwords")
         allow_prefix = flag("allow_changed_prefix")
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, configparser.Error) as exc:
         raise ValueError(f"Ошибка конфигурации {path}: {exc}") from exc
+    CONFIG_DIR = path.parent
     DST_DIR, DST_PREFIX, DEFAULT_NETWORKS = dst_dir, prefix, networks
     RPM_NAME, PASSWORD_CSV_NAME, SSH_USER, SSH_PORT = rpm_name, csv_name, user, port
     KEY_ISSUED_CUTOFF = cutoff
@@ -1787,18 +1840,31 @@ def repair_dst_mode(mapping, credentials):
 
 def main():
     parser = argparse.ArgumentParser(description="Аудит и управляемое обновление ViPNet DST")
-    parser.add_argument("--config", default="config.local.json", help="локальный JSON с разрешёнными сетями")
-    parser.add_argument("--apply", action="store_true", help="открыть меню изменяющих операций (с подтверждением)")
+    parser.add_argument("--config", help="локальные настройки: по умолчанию conf/settings.ini (или прежний config.local.json)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="открыть меню изменяющих операций (с подтверждением)")
+    mode.add_argument("--check-config", action="store_true", help="проверить локальные настройки и файлы без подключения к АРМ")
     args = parser.parse_args()
     if os.geteuid() == 0:
         sys.exit("Запуск от root запрещён; используйте обычного администратора.")
     os.umask(0o077)
     try:
-        load_config(args.config)
+        config_path = resolve_config_path(args.config)
+        load_config(config_path)
     except ValueError as exc:
         sys.exit(str(exc))
     title("ViPNet Fleet | ИНВЕНТАРИЗАЦИЯ И ОБНОВЛЕНИЕ")
+    print(f"Настройки: {config_path}")
     mapping, rpm = find_files(require_rpm=args.apply)
+    if args.check_config:
+        credentials, _ = load_passwords(mapping)
+        eligible = sum(1 for number in mapping if number in credentials and credential_allowed(credentials[number]))
+        print(f"Подсетей: {len(DEFAULT_NETWORKS)}; найдено DST: {len(mapping)}; допущено по паролям: {eligible}")
+        print(f"RPM: {rpm if rpm is not None else 'не найден (для аудита не нужен)'}")
+        print("Локальная проверка завершена. Подключений к АРМ и изменений не выполнялось.")
+        if not rpm or eligible != len(mapping):
+            print("ВНИМАНИЕ: не все локальные файлы готовы для обновления. Проверьте RPM и таблицу паролей.")
+        return
     credentials, credentials_path = load_passwords(mapping) if args.apply else ({}, None)
     print(f"DST: {len(mapping)} файлов из {DST_DIR}")
     print(f"RPM: {rpm}")

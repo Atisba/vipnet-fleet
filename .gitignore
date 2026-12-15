@@ -32,3 +32,9 @@ __pycache__/
 .venv/
 .pytest_cache/
 .coverage
+
+# Локальные настройки и пароли (образцы — единственные исключения).
+/conf/*
+!/conf/README.md
+!/conf/settings.example.ini
+!/conf/dst-passwords.example.csv
